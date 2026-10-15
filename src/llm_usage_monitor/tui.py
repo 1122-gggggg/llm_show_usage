@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Self
 
 from rich import box
 from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
@@ -186,7 +187,10 @@ def _quota_cell(quotas: list[QuotaWindow], *, compact: bool = False) -> Text:
         if left is None:
             text.append("unknown", style="#e0af68")
         else:
-            text.append(f"{left:>3.0f}%", style=_tone(left))
+            percent = (
+                "<1%" if 0 < left < 1 else ">99%" if 99 < left < 100 else f"{left:.0f}%"
+            )
+            text.append(f"{percent:>4}", style=_tone(left))
             text.append(" ")
             text.append_text(_bar(left))
         text.append(f"  {label}")
@@ -201,25 +205,23 @@ def _quota_cell(quotas: list[QuotaWindow], *, compact: bool = False) -> Text:
     return text
 
 
-def _provider_cell(snap: ProviderSnapshot) -> Text:
+def _provider_status(snap: ProviderSnapshot) -> tuple[str, str]:
     remaining = [
         value
         for quota in snap.quotas
         if (value := remaining_percent(quota.used_percent)) is not None
     ]
-    has_unknown = len(remaining) != len(snap.quotas)
-    if not snap.quotas or remaining and min(remaining) <= 10:
-        health = "#f7768e"
-        status = "OFFLINE" if not snap.quotas else "LOW"
-    elif remaining and min(remaining) <= 20:
-        health = "#e0af68"
-        status = "LOW"
-    elif has_unknown:
-        health = "#e0af68"
-        status = "UNKNOWN"
-    else:
-        health = "#9ece6a"
-        status = "OK"
+    if not snap.quotas:
+        return "OFFLINE", "#e0af68"
+    if remaining and min(remaining) <= 20:
+        return "LOW", _tone(min(remaining))
+    if len(remaining) != len(snap.quotas):
+        return "UNKNOWN", "#e0af68"
+    return "OK", "#9ece6a"
+
+
+def _provider_cell(snap: ProviderSnapshot) -> Text:
+    status, health = _provider_status(snap)
     name = _safe_external_text(snap.name, max_length=_MAX_PROVIDER_NAME) or "unknown"
     text = Text(name, style=_PROVIDER_STYLE.get(name, "bold"), overflow="fold")
     text.append(f"\n● [{status}]", style=health)
@@ -254,52 +256,113 @@ def _model_rows(snap: ProviderSnapshot) -> Iterator[tuple[Text, TokenTotals]]:
 
 
 def _overview_table(snapshots: list[ProviderSnapshot]) -> Table:
+    show_usage = any(snap.token_usage_available for snap in snapshots)
     table = Table(
-        box=box.SIMPLE,
+        box=box.SIMPLE_HEAD,
         expand=True,
         show_edge=False,
-        header_style="bold",
-        border_style="dim",
+        header_style="bold #7aa2f7",
+        border_style="#414868",
         padding=(0, 1),
     )
     table.add_column("來源 / 狀態", ratio=2)
     table.add_column("剩餘配額 / 重設時間", ratio=5)
-    table.add_column("今日 tokens", ratio=2)
-    table.add_column("本週 tokens", ratio=2)
+    if show_usage:
+        table.add_column("今日 tokens", ratio=2)
+        table.add_column("本週 tokens", ratio=2)
     for index, snap in enumerate(snapshots):
         if index:
             table.add_section()
-        table.add_row(
-            _provider_cell(snap),
-            _quota_cell(snap.quotas),
-            _token_cell(snap.today, snap.cost_today),
-            _token_cell(snap.week),
-        )
-        for name, totals in _model_rows(snap):
-            table.add_row(Text(""), name, _token_cell(totals), Text(""))
+        cells: list[RenderableType] = [_provider_cell(snap), _quota_cell(snap.quotas)]
+        if show_usage:
+            cells.extend(
+                [
+                    _token_cell(snap.today, snap.cost_today),
+                    _token_cell(snap.week),
+                ]
+                if snap.token_usage_available
+                else [Text("—", style="dim"), Text("—", style="dim")]
+            )
+        table.add_row(*cells)
+        if snap.token_usage_available:
+            for name, totals in _model_rows(snap):
+                table.add_row(Text(""), name, _token_cell(totals), Text(""))
     return table
 
 
 def _provider_card(snap: ProviderSnapshot) -> Panel:
-    usage = Text("今日  ", style="dim")
-    usage.append_text(_token_cell(snap.today, snap.cost_today))
-    usage.append("\n本週  ", style="dim")
-    usage.append_text(_token_cell(snap.week))
-    parts: list[RenderableType] = [
-        _provider_cell(snap),
-        Text(""),
-        _quota_cell(snap.quotas, compact=True),
-        Text(""),
-        usage,
-    ]
-    if snap.by_model_today:
-        models = Table.grid(expand=True, padding=(0, 1))
-        models.add_column(ratio=2, overflow="fold")
-        models.add_column(ratio=1)
-        for name, totals in _model_rows(snap):
-            models.add_row(name, _token_cell(totals))
-        parts.extend([Text(""), models])
-    return Panel(Group(*parts), box=box.ROUNDED, border_style="dim", padding=(0, 1))
+    name = _safe_external_text(snap.name, max_length=_MAX_PROVIDER_NAME) or "unknown"
+    status, health = _provider_status(snap)
+    heading = Table.grid(expand=True, padding=(0, 1))
+    heading.add_column(ratio=1, overflow="fold")
+    heading.add_column()
+    heading.add_row(
+        Text(name, style=_PROVIDER_STYLE.get(name, "bold"), overflow="fold"),
+        Text(f"● {status}", style=health),
+    )
+    parts: list[RenderableType] = [heading]
+    if snap.plan:
+        parts.append(
+            Text(_safe_external_text(snap.plan, max_length=_MAX_PLAN), style="dim")
+        )
+    parts.extend([Text(""), _quota_cell(snap.quotas, compact=True)])
+    if snap.token_usage_available:
+        usage = Text("今日  ", style="dim")
+        usage.append_text(_token_cell(snap.today, snap.cost_today))
+        usage.append("\n本週  ", style="dim")
+        usage.append_text(_token_cell(snap.week))
+        parts.extend([Text(""), usage])
+        if snap.by_model_today:
+            models = Table.grid(expand=True, padding=(0, 1))
+            models.add_column(ratio=2, overflow="fold")
+            models.add_column(ratio=1)
+            for model, totals in _model_rows(snap):
+                models.add_row(model, _token_cell(totals))
+            parts.extend([Text(""), models])
+    return Panel(
+        Group(*parts),
+        box=box.ROUNDED,
+        border_style=health if status != "OK" else "#414868",
+        padding=(0, 1),
+    )
+
+
+def _dashboard_header(
+    snapshots: list[ProviderSnapshot],
+    interval: float | None,
+    now: datetime,
+    *,
+    width: int,
+) -> RenderableType:
+    online = sum(bool(snap.quotas) for snap in snapshots)
+    quotas = [quota for snap in snapshots for quota in snap.quotas]
+    values = [remaining_percent(quota.used_percent) for quota in quotas]
+    low = sum(value is not None and value <= 20 for value in values)
+    unknown = sum(value is None for value in values)
+    summary = Text(f"{online}/{len(snapshots)} CONNECTED", style="bold #9ece6a")
+    if online != len(snapshots):
+        summary.stylize("#e0af68")
+    summary.append(f"  ·  {len(quotas)} QUOTAS", style="dim")
+    summary.append(f"  ·  {low} LOW ≤20%", style="bold #f7768e" if low else "dim")
+    if unknown:
+        summary.append(f"  ·  {unknown} UNKNOWN", style="#e0af68")
+    if online != len(snapshots):
+        summary.append(f"  ·  {len(snapshots) - online} OFFLINE", style="#e0af68")
+    title = Text("LLM LIMITS", style="bold #7aa2f7")
+    title.append("  /  剩餘配額", style="dim")
+    sync = Text(
+        "SNAPSHOT" if interval is None else f"LIVE · {interval:g}s", style="#7aa2f7"
+    )
+    sync.append(f"  更新 {_fmt_last(now)}", style="dim")
+    if width >= 72:
+        heading = Table.grid(expand=True)
+        heading.add_column(ratio=1)
+        heading.add_column(justify="right")
+        heading.add_row(title, sync)
+        content = Group(heading, summary)
+    else:
+        content = Group(title, summary, sync)
+    return Panel(content, box=box.ROUNDED, border_style="#7aa2f7", padding=(0, 1))
 
 
 def _build_dashboard(
@@ -308,9 +371,9 @@ def _build_dashboard(
     now: datetime,
     *,
     width: int,
+    include_header: bool = True,
 ) -> RenderableType:
     notes = Text(overflow="fold")
-    remaining_values: list[float] = []
     for snap in snapshots:
         safe_name = (
             _safe_external_text(snap.name, max_length=_MAX_PROVIDER_NAME) or "unknown"
@@ -322,36 +385,9 @@ def _build_dashboard(
                     notes.append("\n")
                 notes.append(f"{safe_name} · ", style="bold #e0af68")
                 notes.append(safe_note)
-        remaining_values.extend(
-            value
-            for quota in snap.quotas
-            if (value := remaining_percent(quota.used_percent)) is not None
-        )
-
-    online = sum(bool(snap.quotas) for snap in snapshots)
-    offline = len(snapshots) - online
-    low = sum(value <= 10 for value in remaining_values)
-    summary = Text()
-    summary.append(f"{online}/{len(snapshots)} CONNECTED", style="bold #9ece6a")
-    summary.append("   ·   ", style="dim")
-    summary.append(f"{low} LOW ≤10%", style="bold #f7768e" if low else "dim")
-    if offline:
-        summary.append("   ·   ", style="dim")
-        summary.append(f"{offline} OFFLINE", style="#e0af68")
-
-    header = Text("LLM LIMITS", style="bold #7aa2f7")
-    header.append("  /  剩餘配額", style="dim")
-    sync = Text(f"更新 {_fmt_last(now)}", style="dim")
-    sync.append("   ·   ", style="dim")
-    sync.append("ONCE" if interval is None else f"AUTO {interval:g}s", style="#7aa2f7")
-    parts: list[RenderableType] = [
-        Panel(
-            Group(header, Text(""), summary, sync),
-            box=box.ROUNDED,
-            border_style="#7aa2f7",
-            padding=(0, 1),
-        ),
-    ]
+    parts: list[RenderableType] = []
+    if include_header:
+        parts.append(_dashboard_header(snapshots, interval, now, width=width))
     if not snapshots:
         parts.append(
             Panel(
@@ -382,16 +418,127 @@ def _build_dashboard(
 
 
 def _navigation(start: int, stop: int, total: int) -> Text:
-    hint = Text("j/k", style="bold #7aa2f7")
-    hint.append(" 捲動  ·  ")
+    hint = Text("j/k·↑↓", style="bold #7aa2f7")
+    hint.append(" 捲動  PgUp/PgDn 翻頁  g/G·Home/End 頂/底  ")
     hint.append("l", style="bold #7aa2f7")
-    hint.append(" 登入  ·  ")
+    hint.append(" 登入  ")
     hint.append("q", style="bold #7aa2f7")
-    hint.append(" 離開\n")
-    if os.name != "nt":
-        hint.append("按鍵後 Enter  ·  ", style="dim")
+    hint.append(" 離開  ")
     hint.append(f"{start}–{stop} / {total} 行", style="dim")
     return hint
+
+
+class _Cbreak:
+    """POSIX single-key input with guaranteed terminal restoration."""
+
+    def __init__(self) -> None:
+        self._old: object = None
+        self._fd: int | None = None
+
+    def enable(self) -> None:
+        if os.name == "nt" or self._old is not None:
+            return
+        try:
+            import termios
+            import tty
+
+            if not sys.stdin.isatty():
+                return
+            fd = sys.stdin.fileno()
+            self._old = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+            self._fd = fd
+        except (AttributeError, ImportError, OSError, ValueError):
+            self._old = None
+            self._fd = None
+
+    def disable(self) -> None:
+        if self._old is None:
+            return
+        try:
+            import termios
+
+            termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old)
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            self._old = None
+            self._fd = None
+
+    def __enter__(self) -> Self:
+        self.enable()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.disable()
+
+
+def _decode_key(data: bytes) -> str | None:
+    """Map raw key bytes to a navigation command; None means no action."""
+    if not data or data == b"\x1b":
+        return None
+    if data[:1] == b"\x03":
+        raise KeyboardInterrupt
+    if data in (b" ",):
+        return "pagedown"
+    if data in (b"\r", b"\n"):
+        return None
+    sequences = {
+        b"\x1b[A": "k",
+        b"\x1bOA": "k",
+        b"\x1b[B": "j",
+        b"\x1bOB": "j",
+        b"\x1b[5~": "pageup",
+        b"\x1b[6~": "pagedown",
+        b"\x1b[H": "home",
+        b"\x1b[1~": "home",
+        b"\x1bOH": "home",
+        b"\x1b[F": "end",
+        b"\x1b[4~": "end",
+        b"\x1bOF": "end",
+    }
+    if data in sequences:
+        return sequences[data]
+    try:
+        char = data[:1].decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if char == "G":
+        return "G"
+    lowered = char.lower()
+    if lowered in ("j", "k", "l", "q", "g"):
+        return lowered
+    return None
+
+
+def _read_windows_key() -> str | None:
+    import msvcrt
+
+    if not msvcrt.kbhit():
+        return None
+    char = msvcrt.getwch()
+    if not char:
+        return None
+    if char in ("\x00", "\xe0"):
+        code = msvcrt.getwch()
+        return {
+            "H": "k",
+            "P": "j",
+            "I": "pageup",
+            "Q": "pagedown",
+            "G": "home",
+            "O": "end",
+        }.get(code)
+    if char == "\x03":
+        raise KeyboardInterrupt
+    if char == " ":
+        return "pagedown"
+    if char in ("\r", "\n"):
+        return None
+    if char == "G":
+        return "G"
+    lowered = char.lower()
+    return lowered if lowered in ("j", "k", "l", "q", "g") else None
 
 
 @dataclass
@@ -405,27 +552,45 @@ class _Dashboard:
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
-        dashboard = _build_dashboard(
+        render_options = options.update(height=None)
+        viewport = max(1, options.max_height or 24)
+        if not self.key_hint:
+            yield _build_dashboard(
+                self.snapshots,
+                self.interval,
+                self.now,
+                width=options.max_width,
+            )
+            return
+        header = _dashboard_header(
+            self.snapshots, self.interval, self.now, width=options.max_width
+        )
+        header_lines = console.render_lines(header, render_options, new_lines=True)
+        navigation = console.render_lines(
+            _navigation(1, 1, 1), render_options, new_lines=True
+        )
+        body_budget = viewport - len(header_lines) - len(navigation)
+        if body_budget < 1:
+            # Terminal too short: keep header visible, truncate body and controls.
+            body_budget = 0
+            header_lines = header_lines[: max(1, viewport - len(navigation))]
+        body = _build_dashboard(
             self.snapshots,
             self.interval,
             self.now,
             width=options.max_width,
+            include_header=False,
         )
-        if not self.key_hint:
-            yield dashboard
-            return
-        render_options = options.update(height=None)
-        lines = console.render_lines(dashboard, render_options, new_lines=True)
-        total = len(lines)
-        navigation = console.render_lines(
-            _navigation(total, total, total), render_options, new_lines=True
+        body_lines = console.render_lines(body, render_options, new_lines=True)
+        total = len(body_lines)
+        self.scroll = max(0, min(self.scroll, total - body_budget)) if total else 0
+        stop = min(total, self.scroll + body_budget)
+        yield from (segment for line in header_lines for segment in line)
+        yield from (
+            segment for line in body_lines[self.scroll : stop] for segment in line
         )
-        available = max(1, options.max_height - len(navigation))
-        self.scroll = max(0, min(self.scroll, total - available))
-        stop = min(total, self.scroll + available)
-        for line in lines[self.scroll : stop]:
-            yield from line
-        yield _navigation(self.scroll + 1, stop, total)
+        shown_start = self.scroll + 1 if total else 0
+        yield _navigation(shown_start, stop, total)
 
 
 def build_table(
@@ -485,9 +650,12 @@ def _plain_report(snapshots: list[ProviderSnapshot], now: datetime) -> str:
                 if detail:
                     parts.append(f"detail={detail}")
             lines.append("  ".join(parts))
-        lines.append(f"  today  {_plain_totals(snap.today)}")
-        lines.append(f"  week   {_plain_totals(snap.week)}")
-        lines.append(f"  sessions_today={snap.sessions_today}")
+        if not snap.token_usage_available:
+            lines.append("  token_usage=unavailable")
+        else:
+            lines.append(f"  today  {_plain_totals(snap.today)}")
+            lines.append(f"  week   {_plain_totals(snap.week)}")
+            lines.append(f"  sessions_today={snap.sessions_today}")
         last_event = _safe_local_time(snap.last_event)
         if last_event is not None:
             lines.append(f"  last_event={last_event.isoformat(timespec='seconds')}")
@@ -580,35 +748,67 @@ def _stderr_note(message: str) -> None:
     print(message, file=sys.stderr)
 
 
+def _read_posix_key(fd: int) -> bytes:
+    data = os.read(fd, 1)
+    if data != b"\x1b":
+        return data
+    ready, _, _ = select.select([fd], [], [], 0.05)
+    if not ready:
+        return data
+    data += os.read(fd, 1)
+    if len(data) == 2 and data[1:2] not in (b"[", b"O"):
+        return data
+    ready, _, _ = select.select([fd], [], [], 0.05)
+    while ready:
+        chunk = os.read(fd, 1)
+        data += chunk
+        if chunk.isalpha() or chunk in (b"~",):
+            break
+        if len(data) >= 6:
+            break
+        ready, _, _ = select.select([fd], [], [], 0.05)
+    return data
+
+
 def _wait_key(timeout: float) -> str | None:
     """Wait up to timeout seconds for a keypress; None on timeout or when unavailable."""
     if timeout <= 0:
         return None
-    try:
-        if not sys.stdin.isatty():
-            time.sleep(timeout)
-            return None
-        if os.name == "nt":
-            import msvcrt
-
-            end = time.monotonic() + timeout
-            while time.monotonic() < end:
-                if msvcrt.kbhit():
-                    char = msvcrt.getwch()
-                    return char.lower() if char else None
-                time.sleep(0.05)
-            return None
-        ready, _, _ = select.select([sys.stdin], [], [], timeout)
-        if not ready:
-            return None
-        line = sys.stdin.readline()
-        if not line:
-            time.sleep(timeout)
-            return None
-        return line.strip()[:1].lower() or None
-    except (OSError, ValueError):
+    if not sys.stdin.isatty():
         time.sleep(timeout)
         return None
+    if os.name == "nt":
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            try:
+                key = _read_windows_key()
+            except (OSError, ValueError):
+                time.sleep(timeout)
+                return None
+            if key is not None:
+                return key
+            time.sleep(0.02)
+        return None
+    try:
+        fd = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        time.sleep(timeout)
+        return None
+    end = time.monotonic() + timeout
+    while True:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                return None
+            return _decode_key(_read_posix_key(fd))
+        except KeyboardInterrupt:
+            raise
+        except (OSError, ValueError):
+            time.sleep(max(0.0, end - time.monotonic()))
+            return None
 
 
 def run_live(
@@ -628,19 +828,46 @@ def run_live(
     wanted = {provider.key for provider in providers}
     deadline = time.monotonic() + interval
     scroll = 0
-    dashboard = render_once(providers, interval, key_hint=keys)
-    with Live(dashboard, auto_refresh=False, console=console) as live:
+    dashboard = render_once(providers, interval, key_hint=keys, scroll=scroll)
+    with _Cbreak(), Live(dashboard, auto_refresh=False, console=console) as live:
         while True:
             key = _wait_key(max(0.0, deadline - time.monotonic()))
             if key == "q":
                 return
-            if key in ("j", "k"):
-                dashboard.scroll += 5 if key == "j" else -5
+            if key in (
+                "j",
+                "k",
+                "pageup",
+                "pagedown",
+                "home",
+                "end",
+                "g",
+                "G",
+            ):
+                step = console.height - 4 if console.height > 6 else 10
+                if key in ("j", "k"):
+                    dashboard.scroll += 5 if key == "j" else -5
+                elif key == "pagedown":
+                    dashboard.scroll += step
+                elif key == "pageup":
+                    dashboard.scroll -= step
+                elif key in ("home", "g"):
+                    dashboard.scroll = 0
+                else:
+                    dashboard.scroll = 10_000_000
                 live.update(dashboard, refresh=True)
                 scroll = dashboard.scroll
+                if time.monotonic() >= deadline:
+                    dashboard = render_once(
+                        providers, interval, key_hint=keys, scroll=scroll
+                    )
+                    live.update(dashboard, refresh=True)
+                    deadline = time.monotonic() + interval
                 continue
             if key == "l":
                 live.stop()
+                terminal = _Cbreak()
+                terminal.disable()
                 try:
                     ensure_sessions(
                         wanted,
@@ -649,6 +876,7 @@ def run_live(
                         sources=sources if sources is not None else default_sources(),
                     )
                 finally:
+                    terminal.enable()
                     live.start()
                 deadline = time.monotonic() + interval
                 dashboard = render_once(

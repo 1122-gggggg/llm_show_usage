@@ -147,8 +147,8 @@ def main(argv: list[str] | None = None) -> int:
     interactive = sys.stdin.isatty() and sys.stderr.isatty() and live_capable
     try:
         omp_only = wanted == {"ohmypi"}
-        if omp_only and (args.login or args.yes):
-            ok, message = login(
+        sources = (
+            [
                 SourceSpec(
                     key="ohmypi",
                     display="Oh My Pi",
@@ -157,12 +157,7 @@ def main(argv: list[str] | None = None) -> int:
                     session_paths=(),
                     install_hint="請先安裝 Oh My Pi（omp）",
                 )
-            )
-            _menu_print(message)
-            if not ok:
-                return 1
-        sources = (
-            []
+            ]
             if omp_only
             else default_sources(
                 claude_dir=args.claude_dir,
@@ -170,6 +165,11 @@ def main(argv: list[str] | None = None) -> int:
                 grok_dir=args.grok_dir,
             )
         )
+        if omp_only and (args.login or args.yes):
+            ok, message = login(sources[0])
+            _menu_print(message)
+            if not ok:
+                return 1
         if not omp_only and (args.login or args.yes or (interactive and not args.once)):
             ensure_sessions(
                 wanted,

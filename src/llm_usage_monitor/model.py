@@ -42,6 +42,7 @@ class ProviderSnapshot:
     notes: list[str] = field(default_factory=list)
     by_model_today: dict[str, TokenTotals] = field(default_factory=dict)
     cost_today: float | None = None
+    token_usage_available: bool = True
 
 
 def clone_snapshot(snapshot: ProviderSnapshot) -> ProviderSnapshot:

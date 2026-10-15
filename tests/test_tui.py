@@ -249,6 +249,126 @@ def test_responsive_dashboard_preserves_quota_and_usage_values(width: int) -> No
         assert value in rendered
 
 
+@pytest.mark.parametrize("width", [32, 120])
+def test_quota_only_source_does_not_claim_zero_token_usage(width: int) -> None:
+    snapshot = ProviderSnapshot(
+        name="Quota source",
+        plan=None,
+        quotas=[QuotaWindow("weekly", 25, None)],
+        token_usage_available=False,
+    )
+    output = StringIO()
+    Console(file=output, width=width, color_system=None).print(
+        build_table([snapshot], None, datetime(2026, 8, 23, tzinfo=UTC))
+    )
+    assert "75%" in output.getvalue()
+    assert "↑0" not in output.getvalue()
+    assert "↓0" not in output.getvalue()
+    assert "tokens" not in output.getvalue()
+
+
+def test_mixed_sources_preserve_real_zero_and_unknown_token_usage() -> None:
+    snapshots = [
+        ProviderSnapshot(name="Quota only", plan=None, token_usage_available=False),
+        ProviderSnapshot(
+            name="Local logs",
+            plan=None,
+            today=TokenTotals(input=1234),
+            week=TokenTotals(input=9876),
+        ),
+    ]
+    output = StringIO()
+    Console(file=output, width=160, color_system=None).print(
+        build_table(snapshots, None, datetime(2026, 8, 23, tzinfo=UTC))
+    )
+    rows = output.getvalue().splitlines()
+    quota_row = next(row for row in rows if "Quota only" in row)
+    log_row = next(row for row in rows if "Local logs" in row)
+    assert quota_row.count("—") == 2
+    assert "↑1.2k" in log_row
+    assert "↑9.9k" in log_row
+    assert "↓0" in log_row
+
+
+@pytest.mark.parametrize(
+    ("used", "expected"),
+    [(0, "100%"), (0.01, ">99%"), (99.99, "<1%"), (100, "0%")],
+)
+def test_quota_display_distinguishes_near_endpoints(used: float, expected: str) -> None:
+    assert _quota_cell([QuotaWindow("weekly", used, None)]).plain.split()[0] == expected
+
+
+def test_decode_key_maps_single_keys_and_arrows() -> None:
+    from llm_usage_monitor.tui import _decode_key
+
+    assert _decode_key(b"j") == "j"
+    assert _decode_key(b"K") == "k"
+    assert _decode_key(b"q") == "q"
+    assert _decode_key(b"l") == "l"
+    assert _decode_key(b"G") == "G"
+    assert _decode_key(b"\x1b[A") == "k"
+    assert _decode_key(b"\x1b[B") == "j"
+    assert _decode_key(b"\x1b[5~") == "pageup"
+    assert _decode_key(b"\x1b[6~") == "pagedown"
+    assert _decode_key(b"\x1b[H") == "home"
+    assert _decode_key(b"\x1b[F") == "end"
+    assert _decode_key(b"x") is None
+    assert _decode_key(b"") is None
+
+
+def test_quota_only_plain_report_marks_usage_unavailable() -> None:
+    snapshot = ProviderSnapshot(
+        name="Quota source",
+        plan=None,
+        quotas=[QuotaWindow("weekly", 25, None)],
+        token_usage_available=False,
+    )
+    report = _plain_report([snapshot], datetime(2026, 8, 23, tzinfo=UTC))
+    assert "token_usage=unavailable" in report
+    assert "today" not in report
+    assert "sessions_today" not in report
+
+
+def test_pinned_header_stays_visible_with_scrolled_body() -> None:
+    snapshots = [
+        ProviderSnapshot(
+            name=f"Provider {index}",
+            plan=None,
+            quotas=[QuotaWindow("weekly", 25, None)],
+        )
+        for index in range(6)
+    ]
+    snapshots[-1].notes = ["last-source-warning"]
+    dashboard = build_table(
+        snapshots, 10, datetime(2026, 8, 23, tzinfo=UTC), key_hint=True
+    )
+    dashboard.scroll = 10_000
+    output = StringIO()
+    Console(file=output, width=60, height=12, color_system=None).print(dashboard)
+    rendered = output.getvalue()
+    assert "LLM LIMITS" in rendered
+    assert "last-source-warning" in rendered
+    assert "Provider 0" not in rendered
+    assert len(rendered.splitlines()) <= 12
+
+
+def test_navigation_extra_keys_do_not_requery_providers(monkeypatch) -> None:
+    keys = iter(["pagedown", "pageup", "home", "end", "g", "G", "x", "q"])
+    monkeypatch.setattr("llm_usage_monitor.tui._wait_key", lambda _timeout: next(keys))
+    renders = []
+
+    def fake_render(_providers, _interval, **_kwargs):
+        renders.append(1)
+        return SimpleNamespace(scroll=0)
+
+    monkeypatch.setattr("llm_usage_monitor.tui.render_once", fake_render)
+    monkeypatch.setattr("rich.live.Live", _fake_live_class([]))
+
+    run_live([], 10.0)
+
+    assert renders == [1]
+
+
 def test_scroll_reaches_last_source_and_clamps_after_resize() -> None:
     snapshots = [
         ProviderSnapshot(
@@ -393,7 +513,7 @@ def test_live_refresh_uses_fixed_deadlines(monkeypatch) -> None:
         if len(starts) == 4:
             raise StopLoop
         now[0] += 2.0
-        return "rendered"
+        return SimpleNamespace(scroll=0)
 
     class FakeLive:
         def __init__(self, *_args, **_kwargs) -> None:
@@ -431,33 +551,56 @@ def test_wait_key_sleeps_through_timeout_without_tty(monkeypatch) -> None:
     assert sleeps == [5.0]
 
 
-def test_wait_key_reads_line_buffered_key(monkeypatch) -> None:
-    monkeypatch.setattr("llm_usage_monitor.tui.os", SimpleNamespace(name="posix"))
-    fake_stdin = SimpleNamespace(isatty=lambda: True, readline=lambda: "L\n")
-    monkeypatch.setattr(sys, "stdin", fake_stdin)
+def test_live_enters_and_restores_cbreak_terminal(monkeypatch) -> None:
+    events: list[str] = []
+
+    class FakeCbreak:
+        def __enter__(self):
+            events.append("cbreak-enter")
+            return self
+
+        def __exit__(self, *args):
+            events.append("cbreak-exit")
+
+        def disable(self):
+            events.append("disable")
+
+        def enable(self):
+            events.append("enable")
+
+    keys = iter(["k", "q"])
+    monkeypatch.setattr("llm_usage_monitor.tui._wait_key", lambda _timeout: next(keys))
     monkeypatch.setattr(
-        select, "select", lambda *_args, **_kwargs: ([fake_stdin], [], [])
+        "llm_usage_monitor.tui.render_once",
+        lambda *_args, **_kwargs: SimpleNamespace(scroll=0),
     )
+    monkeypatch.setattr("llm_usage_monitor.tui._Cbreak", FakeCbreak)
+    monkeypatch.setattr("rich.live.Live", _fake_live_class(events))
+
+    run_live([], 10.0)
+
+    assert events[:2] == ["cbreak-enter", "enter"]
+    assert events[-2:] == ["exit", "cbreak-exit"]
+
+
+def test_wait_key_reads_raw_single_key_without_enter(monkeypatch) -> None:
+    monkeypatch.setattr("llm_usage_monitor.tui.os", SimpleNamespace(name="posix"))
+    fake_stdin = SimpleNamespace(isatty=lambda: True, fileno=lambda: 7)
+    monkeypatch.setattr(sys, "stdin", fake_stdin)
+    monkeypatch.setattr(select, "select", lambda *_args, **_kwargs: ([7], [], []))
+    monkeypatch.setattr("llm_usage_monitor.tui._read_posix_key", lambda _fd: b"l")
 
     assert _wait_key(5.0) == "l"
 
 
-def test_wait_key_treats_empty_line_and_eof_as_no_key(monkeypatch) -> None:
+def test_wait_key_ignores_unknown_key_without_refresh(monkeypatch) -> None:
     monkeypatch.setattr("llm_usage_monitor.tui.os", SimpleNamespace(name="posix"))
-    monkeypatch.setattr(select, "select", lambda *_args, **_kwargs: (["ready"], [], []))
-    sleeps: list[float] = []
-    monkeypatch.setattr("time.sleep", lambda seconds: sleeps.append(seconds))
+    fake_stdin = SimpleNamespace(isatty=lambda: True, fileno=lambda: 7)
+    monkeypatch.setattr(sys, "stdin", fake_stdin)
+    monkeypatch.setattr(select, "select", lambda *_args, **_kwargs: ([7], [], []))
+    monkeypatch.setattr("llm_usage_monitor.tui._read_posix_key", lambda _fd: b"x")
 
-    monkeypatch.setattr(
-        sys, "stdin", SimpleNamespace(isatty=lambda: True, readline=lambda: "\n")
-    )
     assert _wait_key(5.0) is None
-
-    monkeypatch.setattr(
-        sys, "stdin", SimpleNamespace(isatty=lambda: True, readline=lambda: "")
-    )
-    assert _wait_key(5.0) is None
-    assert sleeps == [5.0]
 
 
 def _fake_live_class(events: list[str]):
@@ -509,7 +652,7 @@ def test_live_ignores_early_keys_without_delaying_refresh(monkeypatch) -> None:
 
     def render(_providers, _interval, **_kwargs):
         starts.append(now[0])
-        return "rendered"
+        return SimpleNamespace(scroll=0)
 
     monkeypatch.setattr("time.monotonic", lambda: now[0])
     monkeypatch.setattr("llm_usage_monitor.tui._wait_key", wait_key)
@@ -525,7 +668,8 @@ def test_live_login_runs_menu_and_resumes_on_l_key(monkeypatch) -> None:
     keys = iter(["l", "q"])
     monkeypatch.setattr("llm_usage_monitor.tui._wait_key", lambda _timeout: next(keys))
     monkeypatch.setattr(
-        "llm_usage_monitor.tui.render_once", lambda *_args, **_kwargs: "rendered"
+        "llm_usage_monitor.tui.render_once",
+        lambda *_args, **_kwargs: SimpleNamespace(scroll=0),
     )
     events: list[str] = []
     monkeypatch.setattr("rich.live.Live", _fake_live_class(events))

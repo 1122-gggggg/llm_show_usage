@@ -6,6 +6,7 @@ from llm_usage_monitor.ohmypi import (
     FAILED_NOTE,
     KNOWN_FAMILIES,
     NOT_INSTALLED_NOTE,
+    STALE_NOTE,
     OhmypiStore,
     build_snapshots,
     parse_omp_payload,
@@ -40,10 +41,12 @@ def _limit(
     }
 
 
-def _report(provider, email, limits, plan=None):
+def _report(provider, email, limits, plan=None, account_id=None):
     metadata = {"email": email}
     if plan:
         metadata["planType"] = plan
+    if account_id:
+        metadata["accountId"] = account_id
     return {
         "provider": provider,
         "fetchedAt": 1789034542538,
@@ -312,3 +315,186 @@ def test_provider_snapshot_uses_store() -> None:
     provider = OhmypiProvider("xai-oauth", store)
     assert provider.key == "ohmypi"
     assert provider.name == "OMP Grok"
+
+
+def test_truncated_local_parts_stay_distinct() -> None:
+    payload = {
+        "reports": [
+            _report(
+                "anthropic",
+                "verylongusername1@gmail.com",
+                [_limit("anthropic:5h", "Claude 5 Hour", "5h", "5 Hour", 0.1)],
+            ),
+            _report(
+                "anthropic",
+                "verylongusername2@gmail.com",
+                [_limit("anthropic:5h", "Claude 5 Hour", "5h", "5 Hour", 0.5)],
+            ),
+        ]
+    }
+    snap = parse_omp_payload(payload)["anthropic"]
+    assert snap.plan == "共2帳號"
+    assert [window.used_percent for window in snap.quotas] == [10.0, 50.0]
+    tags = [window.label.rsplit("·", 1)[0] for window in snap.quotas]
+    assert len(set(tags)) == 2
+    assert all("@" not in window.label for window in snap.quotas)
+
+
+def test_repeated_same_account_report_deduplicates() -> None:
+    payload = {
+        "reports": [
+            _report(
+                "anthropic",
+                "alice@gmail.com",
+                [_limit("anthropic:5h", "Claude 5 Hour", "5h", "5 Hour", 0.1)],
+                account_id="id-1",
+            ),
+            _report(
+                "anthropic",
+                "alice-renamed@gmail.com",
+                [_limit("anthropic:7d", "Claude 7 Day", "7d", "7 Day", 0.5)],
+                account_id="id-1",
+            ),
+        ]
+    }
+    snap = parse_omp_payload(payload)["anthropic"]
+    assert snap.plan is None
+    assert [window.label for window in snap.quotas] == ["5h", "週"]
+
+
+def test_invalid_percentage_kept_as_unknown() -> None:
+    bad = _limit("anthropic:5h", "Claude 5 Hour", "5h", "5 Hour", 0.1)
+    bad["amount"] = {"unit": "percent", "usedFraction": 1.5, "used": 150.0}
+    snap = parse_omp_payload(
+        {"reports": [_report("anthropic", "alice@gmail.com", [bad])]}
+    )["anthropic"]
+    assert [(window.label, window.used_percent) for window in snap.quotas] == [
+        ("5h", None)
+    ]
+    assert snap.notes == []
+
+
+def test_duplicate_windows_keep_conservative_maximum() -> None:
+    bad = _limit("anthropic:5h", "Claude 5 Hour", "5h", "5 Hour", 0.1)
+    bad["amount"] = {"unit": "percent", "usedFraction": 1.5, "used": 150.0}
+    payload = {
+        "reports": [
+            _report(
+                "anthropic",
+                "alice@gmail.com",
+                [
+                    bad,
+                    _limit("anthropic:5h", "Claude 5 Hour", "5h", "5 Hour", 0.2),
+                    _limit("anthropic:5h", "Claude 5 Hour", "5h", "5 Hour", 0.8),
+                ],
+            )
+        ]
+    }
+    snap = parse_omp_payload(payload)["anthropic"]
+    assert [(window.label, window.used_percent) for window in snap.quotas] == [
+        ("5h", 80.0)
+    ]
+
+
+def test_antigravity_member_identified_without_google_parens() -> None:
+    limit = _limit(
+        "google-antigravity:google:default:gemini-weekly",
+        "Gemini",
+        "weekly",
+        "Weekly",
+        0.14,
+    )
+    limit["scope"] = {
+        "provider": "google-antigravity",
+        "projectId": "aicode-consumers",
+        "windowId": "weekly",
+    }
+    snap = parse_omp_payload(
+        {"reports": [_report("google-antigravity", "alice@gmail.com", [limit])]}
+    )["google-antigravity"]
+    assert [window.label for window in snap.quotas] == ["Gemini 週"]
+
+
+def test_transient_failure_keeps_last_success_with_stale_note() -> None:
+    good = {
+        "reports": [
+            _report(
+                "anthropic",
+                "alice@gmail.com",
+                [_limit("anthropic:5h", "Claude 5 Hour", "5h", "5 Hour", 0.1)],
+            )
+        ]
+    }
+    calls = {"count": 0}
+
+    def runner(cmd, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(good), "")
+        return subprocess.CompletedProcess(cmd, 1, "", "boom")
+
+    store = OhmypiStore(runner=runner, ttl=0.0, binary="/fake/omp")
+    assert store.snapshot_for("anthropic").notes == []
+    stale = store.snapshot_for("anthropic")
+    assert [(window.label, window.used_percent) for window in stale.quotas] == [
+        ("5h", 10.0)
+    ]
+    assert stale.notes == [STALE_NOTE]
+
+
+def test_stale_warning_clears_on_recovery() -> None:
+    good = {
+        "reports": [
+            _report(
+                "anthropic",
+                "alice@gmail.com",
+                [_limit("anthropic:5h", "Claude 5 Hour", "5h", "5 Hour", 0.1)],
+            )
+        ]
+    }
+    script = ["good", "fail", "good"]
+
+    def runner(cmd, **kwargs):
+        kind = script.pop(0)
+        if kind == "good":
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(good), "")
+        return subprocess.CompletedProcess(cmd, 1, "", "boom")
+
+    store = OhmypiStore(runner=runner, ttl=0.0, binary="/fake/omp")
+    store.snapshot_for("anthropic")
+    assert store.snapshot_for("anthropic").notes == [STALE_NOTE]
+    recovered = store.snapshot_for("anthropic")
+    assert recovered.notes == []
+    assert [(window.label, window.used_percent) for window in recovered.quotas] == [
+        ("5h", 10.0)
+    ]
+
+
+def test_successful_empty_payload_clears_retained_quotas() -> None:
+    good = {
+        "reports": [
+            _report(
+                "anthropic",
+                "alice@gmail.com",
+                [_limit("anthropic:5h", "Claude 5 Hour", "5h", "5 Hour", 0.1)],
+            )
+        ]
+    }
+    script = ["good", "empty", "fail"]
+
+    def runner(cmd, **kwargs):
+        kind = script.pop(0)
+        if kind == "good":
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(good), "")
+        if kind == "empty":
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"reports": []}), "")
+        return subprocess.CompletedProcess(cmd, 1, "", "boom")
+
+    store = OhmypiStore(runner=runner, ttl=0.0, binary="/fake/omp")
+    store.snapshot_for("anthropic")
+    cleared = store.snapshot_for("anthropic")
+    assert cleared.quotas == []
+    assert cleared.notes == [EMPTY_NOTE]
+    failed = store.snapshot_for("anthropic")
+    assert failed.quotas == []
+    assert failed.notes == [FAILED_NOTE]

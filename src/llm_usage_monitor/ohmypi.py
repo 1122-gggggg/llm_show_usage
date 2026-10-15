@@ -8,6 +8,7 @@ rows cost a single ``omp`` invocation.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import subprocess
@@ -17,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from llm_usage_monitor.model import ProviderSnapshot, QuotaWindow
+from llm_usage_monitor.model import ProviderSnapshot, QuotaWindow, clone_snapshot
 from llm_usage_monitor.process import trusted_which
 
 _FAMILY_DISPLAY = {
@@ -50,6 +51,7 @@ _DEFAULT_TIMEOUT = 30.0
 NOT_INSTALLED_NOTE = "未安裝 omp，安裝 Oh My Pi 後即可顯示各模型額度"
 EMPTY_NOTE = "omp usage 無配額資料，請先在 omp 登入各帳號"
 FAILED_NOTE = "omp usage 讀取失敗"
+STALE_NOTE = f"{FAILED_NOTE}（顯示上次成功資料）"
 
 
 @dataclass
@@ -61,12 +63,16 @@ class _AccountWindow:
     resets_at: datetime | None = None
 
 
+_AccountKey = tuple[str | None, str | None, int | None]
+
+
 @dataclass
 class _FamilyData:
     windows: list[_AccountWindow] = field(default_factory=list)
     plans: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     accounts: list[str] = field(default_factory=list)
+    owners: dict[str, _AccountKey] = field(default_factory=dict)
 
 
 def _clean(value: object) -> str | None:
@@ -126,15 +132,37 @@ def _short_window(*candidates: object) -> str | None:
     return None
 
 
-def _antigravity_member(label: str | None, shared: bool) -> str:
+_ANTIGRAVITY_MEMBERS = {
+    "google": "Gemini",
+    "gemini": "Gemini",
+    "anthropic": "Claude",
+    "claude": "Claude",
+    "openai": "GPT",
+    "gpt": "GPT",
+}
+
+
+def _antigravity_member(
+    label: str | None, shared: bool, limit_id: object = None
+) -> str:
     if shared:
         return "Claude/GPT"
-    inner = ""
     if label and "(" in label and label.endswith(")"):
         inner = label.rsplit("(", 1)[-1][:-1].strip().lower()
-    return {"google": "Gemini", "anthropic": "Claude", "openai": "GPT"}.get(
-        inner, inner or "其他"
-    )
+        if inner in _ANTIGRAVITY_MEMBERS:
+            return _ANTIGRAVITY_MEMBERS[inner]
+        if inner:
+            return inner
+    if isinstance(limit_id, str):
+        for part in limit_id.strip().lower().split(":"):
+            if part in _ANTIGRAVITY_MEMBERS:
+                return _ANTIGRAVITY_MEMBERS[part]
+    if label:
+        blob = label.strip().lower()
+        for token, member in _ANTIGRAVITY_MEMBERS.items():
+            if token in blob:
+                return member
+    return "其他"
 
 
 def _window_label(family: str, limit: dict) -> str:
@@ -145,7 +173,9 @@ def _window_label(family: str, limit: dict) -> str:
     if family == "google-antigravity":
         scope = limit.get("scope")
         scope = scope if isinstance(scope, dict) else {}
-        member = _antigravity_member(raw_label, scope.get("shared") is True)
+        member = _antigravity_member(
+            raw_label, scope.get("shared") is True, limit.get("id")
+        )
         return f"{member} {short}" if short else member
     if family == "xai-oauth":
         blob = f"{_clean(limit.get('id')) or ''} {raw_label or ''}".lower()
@@ -158,10 +188,26 @@ def _window_label(family: str, limit: dict) -> str:
     return text if len(text) <= 24 else f"{text[:23].rstrip()}…"
 
 
-def _account_tag(report: dict, index: int) -> str:
-    """Short human tag for one omp report (email local part, max 12 chars)."""
+def _metadata(report: dict) -> dict:
     metadata = report.get("metadata")
-    metadata = metadata if isinstance(metadata, dict) else {}
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def _account_key(report: dict, index: int) -> _AccountKey:
+    """Stable identity for dedupe; distinct accounts stay distinct."""
+    metadata = _metadata(report)
+    email = _clean(metadata.get("email"))
+    account_id = _clean(metadata.get("accountId"))
+    if account_id is not None:
+        return (account_id, None, None)
+    if email is not None:
+        return (None, email.casefold(), None)
+    return (None, None, index)
+
+
+def _base_tag(report: dict, index: int) -> str:
+    """Short tag root that never exposes the full email address."""
+    metadata = _metadata(report)
     email = _clean(metadata.get("email"))
     if email:
         local = email.split("@")[0].strip()
@@ -176,19 +222,42 @@ def _account_tag(report: dict, index: int) -> str:
     return f"帳號{index + 1}"
 
 
+def _account_tag(report: dict, index: int, taken: dict[str, _AccountKey]) -> str:
+    """Unique short tag per family; same account reuses its tag."""
+    key = _account_key(report, index)
+    for tag, owner in taken.items():
+        if owner == key:
+            return tag
+    base = _base_tag(report, index)
+    if base not in taken:
+        return base
+    seed = "|".join("" if part is None else str(part) for part in key)
+    suffix = hashlib.sha256(seed.encode("utf-8", "replace")).hexdigest()[:4]
+    candidate = f"{base}·{suffix}"
+    salt = 0
+    while candidate in taken:
+        salt += 1
+        candidate = f"{base}·{suffix}{salt}"
+    return candidate
+
+
 def parse_omp_payload(data: object) -> dict[str, ProviderSnapshot]:
     """Parse ``omp usage --json`` into one snapshot per known family.
 
     Every omp account keeps its own windows so multiple logins under one
     family (e.g. two Antigravity accounts) are all visible at once without
     switching CLIs. All quota values are stored as *used* percent; the TUI
-    renders them as remaining (剩餘) percent.
+    renders them as remaining (剩餘) percent. Limits without a usable
+    percentage are kept as unknown windows instead of being hidden.
     """
 
     def _error(note: str) -> dict[str, ProviderSnapshot]:
         return {
             family: ProviderSnapshot(
-                name=f"OMP {_FAMILY_DISPLAY[family]}", plan=None, notes=[note]
+                name=f"OMP {_FAMILY_DISPLAY[family]}",
+                plan=None,
+                notes=[note],
+                token_usage_available=False,
             )
             for family in KNOWN_FAMILIES
         }
@@ -210,12 +279,12 @@ def parse_omp_payload(data: object) -> dict[str, ProviderSnapshot]:
                 unknown.add(family.strip())
             continue
         entry = grouped.setdefault(family, _FamilyData())
-        tag = _account_tag(report, index)
+        tag = _account_tag(report, index, entry.owners)
         if tag not in entry.accounts:
             entry.accounts.append(tag)
+            entry.owners[tag] = _account_key(report, index)
         order = entry.accounts.index(tag)
-        metadata = report.get("metadata")
-        metadata = metadata if isinstance(metadata, dict) else {}
+        metadata = _metadata(report)
         plan = _clean(metadata.get("planType"))
         if plan and plan not in entry.plans:
             entry.plans.append(plan)
@@ -226,8 +295,6 @@ def parse_omp_payload(data: object) -> dict[str, ProviderSnapshot]:
             if not isinstance(limit, dict):
                 continue
             used = _used_percent(limit.get("amount"))
-            if used is None:
-                continue
             label = _window_label(family, limit)
             window = limit.get("window")
             window = window if isinstance(window, dict) else {}
@@ -250,11 +317,13 @@ def parse_omp_payload(data: object) -> dict[str, ProviderSnapshot]:
                         resets_at=resets_at,
                     )
                 )
-            elif used > existing.used_percent:
+            elif used is not None and (
+                existing.used_percent is None or used > existing.used_percent
+            ):
                 existing.used_percent = used
                 existing.resets_at = resets_at
             status = limit.get("status")
-            if status == "exhausted" or used >= 100.0:
+            if status == "exhausted" or (used is not None and used >= 100.0):
                 note = f"{tag}·{label} 已耗盡"
                 if note not in entry.notes:
                     entry.notes.append(note)
@@ -265,7 +334,10 @@ def parse_omp_payload(data: object) -> dict[str, ProviderSnapshot]:
         entry = grouped.get(family)
         if entry is None or not entry.windows:
             snapshots[family] = ProviderSnapshot(
-                name=name, plan=None, notes=[EMPTY_NOTE]
+                name=name,
+                plan=None,
+                notes=[EMPTY_NOTE],
+                token_usage_available=False,
             )
             continue
         multi = len(entry.accounts) > 1
@@ -289,6 +361,7 @@ def parse_omp_payload(data: object) -> dict[str, ProviderSnapshot]:
             plan=plan,
             quotas=windows,
             notes=list(entry.notes),
+            token_usage_available=False,
         )
     if unknown and _UNKNOWN_CARRIER in snapshots:
         carrier = snapshots[_UNKNOWN_CARRIER]
@@ -298,8 +371,28 @@ def parse_omp_payload(data: object) -> dict[str, ProviderSnapshot]:
     return snapshots
 
 
+def _with_stale_note(
+    snapshots: dict[str, ProviderSnapshot],
+) -> dict[str, ProviderSnapshot]:
+    retained = {family: clone_snapshot(snap) for family, snap in snapshots.items()}
+    for snap in retained.values():
+        if STALE_NOTE not in snap.notes:
+            snap.notes.append(STALE_NOTE)
+    return retained
+
+
+def _has_quotas(snapshots: dict[str, ProviderSnapshot] | None) -> bool:
+    return bool(snapshots) and any(snap.quotas for snap in snapshots.values())
+
+
 class OhmypiStore:
-    """Fetch ``omp usage --json`` at most once per TTL across providers."""
+    """Fetch ``omp usage --json`` at most once per TTL across providers.
+
+    A transient fetch failure keeps the last successful quotas and adds an
+    explicit stale warning; the next success replaces it. A successful but
+    empty payload (logged out) clears retained quotas instead of reusing
+    stale data.
+    """
 
     def __init__(
         self,
@@ -316,6 +409,7 @@ class OhmypiStore:
         self._lock = threading.Lock()
         self._cached_at = float("-inf")
         self._cached: dict[str, ProviderSnapshot] | None = None
+        self._last_good: dict[str, ProviderSnapshot] | None = None
 
     def snapshots(self) -> dict[str, ProviderSnapshot]:
         with self._lock:
@@ -323,7 +417,24 @@ class OhmypiStore:
             if self._cached is not None and now - self._cached_at < self._ttl:
                 return self._cached
             payload = self._fetch()
+            if payload is not None and "__error__" in payload:
+                if _has_quotas(self._last_good):
+                    assert self._last_good is not None
+                    self._cached = _with_stale_note(self._last_good)
+                    self._cached_at = time.monotonic()
+                    return self._cached
+                self._cached = build_snapshots(payload)
+                self._cached_at = time.monotonic()
+                return self._cached
             self._cached = build_snapshots(payload)
+            if _has_quotas(self._cached):
+                self._last_good = {
+                    family: clone_snapshot(snap)
+                    for family, snap in self._cached.items()
+                }
+            elif payload is not None and "__error__" not in payload:
+                # Successful logout/empty payload: clear, do not keep stale data.
+                self._last_good = None
             self._cached_at = time.monotonic()
             return self._cached
 
@@ -336,6 +447,7 @@ class OhmypiStore:
             name=f"OMP {_FAMILY_DISPLAY.get(family, family)}",
             plan=None,
             notes=[EMPTY_NOTE],
+            token_usage_available=False,
         )
 
     def _fetch(self) -> dict | None:
@@ -376,7 +488,10 @@ def build_snapshots(payload: dict | None) -> dict[str, ProviderSnapshot]:
         return parse_omp_payload(payload)
     return {
         family: ProviderSnapshot(
-            name=f"OMP {_FAMILY_DISPLAY[family]}", plan=None, notes=[note]
+            name=f"OMP {_FAMILY_DISPLAY[family]}",
+            plan=None,
+            notes=[note],
+            token_usage_available=False,
         )
         for family in KNOWN_FAMILIES
     }
