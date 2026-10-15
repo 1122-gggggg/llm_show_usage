@@ -20,6 +20,7 @@ def build_providers(
     quota: QuotaClient | None = None,
     opencode_auth: Path | None = None,
     ohmypi_store: OhmypiStore | None = None,
+    omp_sessions_dir: Path | None = None,
 ) -> list[Provider]:
     live = quota or QuotaClient(ttl=10)
     return [
@@ -29,5 +30,5 @@ def build_providers(
         OpenCodeProvider(opencode_db, live, auth_path=opencode_auth),
         CopilotProvider(live),
         AntigravityProvider(),
-        *build_ohmypi_providers(ohmypi_store),
+        *build_ohmypi_providers(ohmypi_store, sessions_root=omp_sessions_dir),
     ]

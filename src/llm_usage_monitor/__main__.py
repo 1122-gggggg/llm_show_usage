@@ -119,6 +119,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--grok-dir", type=_expanded_path)
     parser.add_argument("--opencode-db", type=_expanded_path)
     parser.add_argument("--opencode-auth", type=_expanded_path)
+    parser.add_argument("--omp-sessions-dir", type=_expanded_path)
     return parser.parse_args(argv)
 
 
@@ -180,7 +181,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         providers = (
-            build_ohmypi_providers()
+            build_ohmypi_providers(sessions_root=args.omp_sessions_dir)
             if omp_only
             else [
                 provider
@@ -190,6 +191,7 @@ def main(argv: list[str] | None = None) -> int:
                     grok_dir=args.grok_dir,
                     opencode_db=args.opencode_db,
                     opencode_auth=args.opencode_auth,
+                    omp_sessions_dir=args.omp_sessions_dir,
                 )
                 if provider.key in wanted
             ]

@@ -123,7 +123,10 @@ llu [update] [--interval 10]
           [--claude-dir PATH] [--codex-dir PATH]
           [--grok-dir PATH] [--opencode-db PATH]
           [--opencode-auth PATH]
+          [--omp-sessions-dir PATH]
 ```
+
+`--omp-sessions-dir` 預設為 `~/.omp/agent/sessions`，亦可用 `OMP_SESSIONS_DIR` 環境變數覆寫；讀不到該目錄時 OMP 各列的 token 明細顯示 `—`，配額不受影響。
 
 ## 各來源登入說明
 
@@ -200,11 +203,7 @@ omp auth-broker login
 - **配額優先**：每個視窗先顯示剩餘百分比與 10 格進度條，再顯示帳號 / 配額名稱與本機時區的重設時間；多帳號保留各自的列。前綴相同時以短雜湊後綴區分，不顯示完整 email。
 - `CONNECTED`：有配額視窗資料的來源數 / 總來源數；不代表每個視窗都有可用百分比。表頭另列配額視窗總數、`LOW ≤20%` 與 `UNKNOWN` 計數。
 - 頂部 `LOW ≤20%`：剩餘量低於或等於 20% 的配額視窗數；`OFFLINE` 表示來源尚無配額資料。
-- 來源狀態：`OK` 表示已知配額皆超過 20%；`LOW` 表示至少一個視窗剩餘量 ≤20%；`UNKNOWN` 表示仍有未取得有效百分比的視窗（顯示 `unknown`，不會當成 100% 或隱藏）。低配額優先於未知狀態。
-- 綠色：剩餘量 >20%；黃色：10% < 剩餘量 ≤20%；紅色：剩餘量 ≤10%。端點附近以 `<1%` / `>99%` 區分，避免與真正的 0% / 100% 混淆。
-- `今日` / `本週`：只在有本機日誌或資料庫的來源顯示；OMP 只提供官方配額，不提供 token 統計，會顯示 `—`，非 TTY 則標 `token_usage=unavailable`，不會謊報為 0。
-- **來源提醒**：獨立警告區塊顯示登入失效、配額 API 暫時失敗或來源缺少 token 明細。`omp usage` 短暫失敗會保留上次成功資料並標示「顯示上次成功資料」。
-- **長畫面導覽**：表頭固定在頂部、操作列固定在底部，只裁中段內容並顯示目前可見行數；`j` / `k` 每次捲動 5 行，方向鍵、`PgUp` / `PgDn`、`g` / `G`（或 `Home` / `End`）亦可導覽，不會因捲動重新查詢 API，定時更新保留捲動位置。`--once` 與非 TTY 輸出仍一次列出完整資料。
+- `今日` / `本週`：OMP 各列直接加總 `~/.omp/agent/sessions` 本機 transcript 的 assistant 用量（增量掃描、跨日/跨週自動重算，零用量的列維持 `—`）；`omp usage` 只提供官方配額，不提供 token 統計，`--once` 與非 TTY 另標 `token_usage=unavailable` 的列代表該來源尚無可用明細。獨立 CLI 欄（`--providers claude` 等）則沿用各自 CLI 的日誌或資料庫。
 
 ## 疑難排解
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from llm_usage_monitor.model import ProviderSnapshot
 from llm_usage_monitor.ohmypi import (
     _FAMILY_DISPLAY,
@@ -30,6 +32,8 @@ class OhmypiProvider:
         return self._store.snapshot_for(self.family)
 
 
-def build_ohmypi_providers(store: OhmypiStore | None = None) -> list[OhmypiProvider]:
-    shared = store or OhmypiStore()
+def build_ohmypi_providers(
+    store: OhmypiStore | None = None, sessions_root: Path | str | None = None
+) -> list[OhmypiProvider]:
+    shared = store or OhmypiStore(sessions_root=sessions_root)
     return [OhmypiProvider(family, shared) for family in KNOWN_FAMILIES]

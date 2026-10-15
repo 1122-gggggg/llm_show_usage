@@ -16,9 +16,16 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
-from llm_usage_monitor.model import ProviderSnapshot, QuotaWindow, clone_snapshot
+from llm_usage_monitor.model import (
+    ProviderSnapshot,
+    QuotaWindow,
+    TokenTotals,
+    clone_snapshot,
+)
+from llm_usage_monitor.omp_sessions import OmpSessionUsage
 from llm_usage_monitor.process import trusted_which
 
 _FAMILY_DISPLAY = {
@@ -361,7 +368,6 @@ def parse_omp_payload(data: object) -> dict[str, ProviderSnapshot]:
             plan=plan,
             quotas=windows,
             notes=list(entry.notes),
-            token_usage_available=False,
         )
     if unknown and _UNKNOWN_CARRIER in snapshots:
         carrier = snapshots[_UNKNOWN_CARRIER]
@@ -392,6 +398,11 @@ class OhmypiStore:
     explicit stale warning; the next success replaces it. A successful but
     empty payload (logged out) clears retained quotas instead of reusing
     stale data.
+
+    Token totals come from OMP's own session transcripts
+    (``~/.omp/agent/sessions``), refreshed incrementally on every call, so
+    今日/本週 tokens track live usage while quota subprocess calls stay
+    TTL-throttled.
     """
 
     def __init__(
@@ -401,11 +412,18 @@ class OhmypiStore:
         ttl: float = _DEFAULT_TTL,
         timeout: float = _DEFAULT_TIMEOUT,
         binary: str | None = None,
+        sessions_root: Path | str | None = None,
+        usage: OmpSessionUsage | None = None,
     ) -> None:
         self._runner = runner or subprocess.run
         self._ttl = max(0.0, ttl)
         self._timeout = max(0.1, timeout)
         self._binary = binary
+        if usage is not None:
+            self._usage = usage
+        else:
+            root = Path(sessions_root).expanduser() if sessions_root else None
+            self._usage = OmpSessionUsage(root) if root else OmpSessionUsage()
         self._lock = threading.Lock()
         self._cached_at = float("-inf")
         self._cached: dict[str, ProviderSnapshot] | None = None
@@ -413,17 +431,21 @@ class OhmypiStore:
 
     def snapshots(self) -> dict[str, ProviderSnapshot]:
         with self._lock:
+            self._usage.refresh()
             now = time.monotonic()
             if self._cached is not None and now - self._cached_at < self._ttl:
+                self._apply_usage(self._cached)
                 return self._cached
             payload = self._fetch()
             if payload is not None and "__error__" in payload:
                 if _has_quotas(self._last_good):
                     assert self._last_good is not None
                     self._cached = _with_stale_note(self._last_good)
+                    self._apply_usage(self._cached)
                     self._cached_at = time.monotonic()
                     return self._cached
                 self._cached = build_snapshots(payload)
+                self._apply_usage(self._cached)
                 self._cached_at = time.monotonic()
                 return self._cached
             self._cached = build_snapshots(payload)
@@ -435,8 +457,35 @@ class OhmypiStore:
             elif payload is not None and "__error__" not in payload:
                 # Successful logout/empty payload: clear, do not keep stale data.
                 self._last_good = None
+            self._apply_usage(self._cached)
             self._cached_at = time.monotonic()
             return self._cached
+
+    def _apply_usage(self, snapshots: dict[str, ProviderSnapshot]) -> None:
+        """Overlay fresh transcript totals onto quota snapshots in place."""
+        for family, snap in snapshots.items():
+            buckets = self._usage.usage_for(family)
+            used = buckets.today.total or buckets.week.total
+            if not self._usage.available or not used:
+                snap.today = TokenTotals()
+                snap.week = TokenTotals()
+                snap.by_model_today = {}
+                snap.sessions_today = 0
+                snap.last_event = None
+                snap.cost_today = None
+                snap.token_usage_available = False
+                continue
+            snap.today = buckets.today
+            snap.week = buckets.week
+            snap.by_model_today = {
+                model: totals
+                for model, totals in buckets.by_model_today.items()
+                if totals.total
+            }
+            snap.sessions_today = len(buckets.sessions_today)
+            snap.last_event = buckets.last_event
+            snap.cost_today = buckets.cost_today
+            snap.token_usage_available = True
 
     def snapshot_for(self, family: str) -> ProviderSnapshot:
         snapshots = self.snapshots()
