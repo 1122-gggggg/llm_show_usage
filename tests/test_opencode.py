@@ -133,6 +133,71 @@ def test_opencode_models_week_cost_and_reasoning(tmp_path: Path) -> None:
     assert snap.notes == ["BYOK,無配額資料"]
 
 
+def test_opencode_does_not_parse_messages_before_current_week(
+    tmp_path: Path, monkeypatch
+) -> None:
+    now = datetime.now(UTC)
+    old = now - timedelta(days=14)
+    db = tmp_path / "opencode.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)"
+    )
+    for msg_id, model, ts, input_tokens in (
+        ("old", "old-model", old, 100),
+        ("current", "current-model", now, 10),
+    ):
+        _insert(
+            conn,
+            msg_id,
+            msg_id,
+            {
+                "role": "assistant",
+                "modelID": model,
+                "tokens": {"input": input_tokens, "output": 1, "reasoning": 0},
+                "cost": 0.0,
+                "time": {"created": int(ts.timestamp() * 1000)},
+            },
+            ts,
+        )
+    conn.commit()
+    conn.close()
+    parsed_models: list[str] = []
+    real_parse = opencode_module._parse_message
+
+    def tracking_parse(raw):
+        parsed = real_parse(raw)
+        if parsed is not None:
+            parsed_models.append(parsed[2])
+        return parsed
+
+    monkeypatch.setattr(opencode_module, "_parse_message", tracking_parse)
+
+    snap = OpenCodeProvider(db, quota=QuotaClient.disabled()).snapshot()
+
+    assert snap.today.input == 10
+    assert snap.week.input == 10
+    assert parsed_models == ["current-model"]
+    assert snap.last_event is not None
+    assert abs((snap.last_event - now).total_seconds()) < 0.001
+
+
+def test_opencode_keeps_latest_event_when_usage_is_before_current_week(
+    tmp_path: Path,
+) -> None:
+    now = datetime.now(UTC)
+    old = now - timedelta(days=14)
+    db = tmp_path / "opencode.db"
+    _single_message_db(db, old)
+
+    snap = OpenCodeProvider(db, quota=QuotaClient.disabled()).snapshot()
+
+    expected = datetime.fromtimestamp(int(old.timestamp() * 1000) / 1000, tz=UTC)
+    assert snap.today.total == 0
+    assert snap.week.total == 0
+    assert snap.last_event == expected
+
+
 def test_opencode_missing_db(tmp_path: Path) -> None:
     snap = OpenCodeProvider(
         tmp_path / "nope.db", quota=QuotaClient.disabled()
@@ -434,7 +499,7 @@ def test_opencode_streams_large_result_in_bounded_batches(
     class Connection:
         closed = False
 
-        def execute(self, statement: str):
+        def execute(self, statement: str, _parameters=()):
             if statement.startswith("SELECT"):
                 return Cursor()
             return self

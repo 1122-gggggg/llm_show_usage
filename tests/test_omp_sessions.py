@@ -107,7 +107,12 @@ def test_parse_session_line_rejects_non_assistant() -> None:
 
 
 def test_store_overlays_live_session_usage(tmp_path: Path) -> None:
-    now = datetime.now(UTC).replace(microsecond=0)
+    now = (
+        datetime.now()
+        .astimezone()
+        .replace(hour=12, minute=0, second=0, microsecond=0)
+        .astimezone(UTC)
+    )
     session_dir = tmp_path / "proj"
     session_dir.mkdir()
     transcript = session_dir / "sess.jsonl"
@@ -122,7 +127,7 @@ def test_store_overlays_live_session_usage(tmp_path: Path) -> None:
         runner=_runner({"reports": [_report([_limit()])]}),
         ttl=60.0,
         binary="/fake/omp",
-        sessions_root=tmp_path,
+        usage=OmpSessionUsage(tmp_path, clock=lambda: now),
     )
     snap = store.snapshot_for("anthropic")
     assert snap.quotas and snap.token_usage_available is True

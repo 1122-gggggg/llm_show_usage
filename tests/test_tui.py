@@ -673,10 +673,32 @@ def test_live_login_runs_menu_and_resumes_on_l_key(monkeypatch) -> None:
     )
     events: list[str] = []
     monkeypatch.setattr("rich.live.Live", _fake_live_class(events))
+    terminals = []
+
+    class FakeCbreak:
+        def __init__(self) -> None:
+            self.active = False
+            terminals.append(self)
+
+        def __enter__(self):
+            self.active = True
+            return self
+
+        def __exit__(self, *_args) -> None:
+            self.active = False
+
+        def disable(self) -> None:
+            self.active = False
+
+        def enable(self) -> None:
+            self.active = True
+
+    monkeypatch.setattr("llm_usage_monitor.tui._Cbreak", FakeCbreak)
     calls: dict[str, object] = {}
 
     def fake_sessions(wanted, *, select, printer, sources):
         calls["wanted"] = wanted
+        calls["terminal_active"] = terminals[0].active
         events.append("login-menu")
         return []
 
@@ -686,3 +708,6 @@ def test_live_login_runs_menu_and_resumes_on_l_key(monkeypatch) -> None:
 
     assert events == ["enter", "stop", "login-menu", "start", "update", "exit"]
     assert calls["wanted"] == {"codex"}
+    assert calls["terminal_active"] is False
+    assert len(terminals) == 1
+    assert terminals[0].active is False

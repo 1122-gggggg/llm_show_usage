@@ -487,8 +487,13 @@ class OhmypiStore:
             snap.cost_today = buckets.cost_today
             snap.token_usage_available = True
 
-    def snapshot_for(self, family: str) -> ProviderSnapshot:
-        snapshots = self.snapshots()
+    def snapshot_for(
+        self,
+        family: str,
+        *,
+        snapshots: dict[str, ProviderSnapshot] | None = None,
+    ) -> ProviderSnapshot:
+        snapshots = self.snapshots() if snapshots is None else snapshots
         snapshot = snapshots.get(family)
         if snapshot is not None:
             return snapshot

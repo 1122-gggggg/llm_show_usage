@@ -21,6 +21,7 @@ from llm_usage_monitor.aggregate import fmt_tokens
 from llm_usage_monitor.login import default_sources, ensure_sessions
 from llm_usage_monitor.model import ProviderSnapshot, QuotaWindow, TokenTotals
 from llm_usage_monitor.providers.base import Provider
+from llm_usage_monitor.providers.ohmypi import OhmypiProvider
 
 _PROVIDER_STYLE = {
     "Claude": "bold #f4a261",
@@ -611,9 +612,53 @@ def _safe_snapshot(provider: Provider) -> ProviderSnapshot:
         return ProviderSnapshot(name=provider.name, plan=None, notes=[note])
 
 
+def _safe_ohmypi_snapshots(
+    providers: list[OhmypiProvider],
+) -> list[ProviderSnapshot]:
+    store = providers[0]._store
+    try:
+        snapshots = store.snapshots()
+        return [
+            store.snapshot_for(provider.family, snapshots=snapshots)
+            for provider in providers
+        ]
+    except Exception as exc:  # noqa: BLE001
+        note = f"{exc.__class__.__name__}: snapshot failed"
+        return [
+            ProviderSnapshot(name=provider.name, plan=None, notes=[note])
+            for provider in providers
+        ]
+
+
 def _collect_snapshots(providers: list[Provider]) -> list[ProviderSnapshot]:
+    groups: dict[int, list[tuple[int, OhmypiProvider]]] = {}
+    for index, provider in enumerate(providers):
+        if isinstance(provider, OhmypiProvider):
+            groups.setdefault(id(provider._store), []).append((index, provider))
+
+    results: dict[int, ProviderSnapshot] = {}
     with ThreadPoolExecutor(max_workers=max(1, len(providers))) as pool:
-        return list(pool.map(_safe_snapshot, providers))
+        futures = [
+            (index, pool.submit(_safe_snapshot, provider))
+            for index, provider in enumerate(providers)
+            if not isinstance(provider, OhmypiProvider)
+        ]
+        group_futures = [
+            (
+                entries,
+                pool.submit(
+                    _safe_ohmypi_snapshots,
+                    [provider for _, provider in entries],
+                ),
+            )
+            for entries in groups.values()
+        ]
+        for index, future in futures:
+            results[index] = future.result()
+        for entries, future in group_futures:
+            for (index, _), snapshot in zip(entries, future.result(), strict=True):
+                results[index] = snapshot
+    return [results[index] for index in range(len(providers))]
 
 
 def _plain_totals(totals: TokenTotals) -> str:
@@ -829,7 +874,8 @@ def run_live(
     deadline = time.monotonic() + interval
     scroll = 0
     dashboard = render_once(providers, interval, key_hint=keys, scroll=scroll)
-    with _Cbreak(), Live(dashboard, auto_refresh=False, console=console) as live:
+    terminal = _Cbreak()
+    with terminal, Live(dashboard, auto_refresh=False, console=console) as live:
         while True:
             key = _wait_key(max(0.0, deadline - time.monotonic()))
             if key == "q":
@@ -866,7 +912,6 @@ def run_live(
                 continue
             if key == "l":
                 live.stop()
-                terminal = _Cbreak()
                 terminal.disable()
                 try:
                     ensure_sessions(

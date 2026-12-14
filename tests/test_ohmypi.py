@@ -1,6 +1,7 @@
 import json
 import subprocess
 
+from llm_usage_monitor.model import TokenTotals
 from llm_usage_monitor.ohmypi import (
     EMPTY_NOTE,
     FAILED_NOTE,
@@ -11,7 +12,9 @@ from llm_usage_monitor.ohmypi import (
     build_snapshots,
     parse_omp_payload,
 )
+from llm_usage_monitor.omp_sessions import FamilyUsage
 from llm_usage_monitor.providers.ohmypi import OhmypiProvider, build_ohmypi_providers
+from llm_usage_monitor.tui import _collect_snapshots
 
 
 def _limit(
@@ -308,6 +311,36 @@ def test_providers_share_one_store() -> None:
     ]
     stores = {id(provider._store) for provider in providers}
     assert len(stores) == 1
+
+
+def test_shared_store_refreshes_token_usage_once_per_collection() -> None:
+    class CountingUsage:
+        available = True
+
+        def __init__(self) -> None:
+            self.refreshes = 0
+
+        def refresh(self) -> None:
+            self.refreshes += 1
+
+        def usage_for(self, family: str) -> FamilyUsage:
+            return FamilyUsage(
+                today=TokenTotals(input=KNOWN_FAMILIES.index(family) + 1)
+            )
+
+    def runner(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"reports": []}), "")
+
+    usage = CountingUsage()
+    store = OhmypiStore(
+        runner=runner, ttl=60.0, binary="/fake/omp", usage=usage
+    )
+    providers = build_ohmypi_providers(store)
+
+    snapshots = _collect_snapshots(providers)
+
+    assert usage.refreshes == 1
+    assert [snapshot.today.input for snapshot in snapshots] == [1, 2, 3, 4, 5]
 
 
 def test_provider_snapshot_uses_store() -> None:

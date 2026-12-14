@@ -5,7 +5,7 @@ import sqlite3
 import time
 import urllib.parse
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from llm_usage_monitor.model import ProviderSnapshot, TokenTotals, clone_snapshot
@@ -195,13 +195,19 @@ class OpenCodeProvider:
         local_now = now.astimezone()
         local_today = local_now.date()
         local_week = local_now.isocalendar()[:2]
+        monday = (local_now - timedelta(days=local_now.weekday())).date()
+        week_start = datetime(monday.year, monday.month, monday.day).astimezone()
+        week_start_ms = int(week_start.timestamp() * 1000)
 
         conn: sqlite3.Connection | None = None
         try:
             conn = sqlite3.connect(_sqlite_ro_uri(self.db_path), uri=True)
             conn.execute("PRAGMA query_only=ON")
             conn.execute("PRAGMA busy_timeout=1000")
-            cursor = conn.execute("SELECT session_id, data FROM message")
+            cursor = conn.execute(
+                "SELECT session_id, data FROM message WHERE time_created >= ?",
+                (week_start_ms,),
+            )
             while rows := cursor.fetchmany(self._batch_size):
                 for session_id, raw in rows:
                     parsed = _parse_message(raw)
@@ -223,6 +229,20 @@ class OpenCodeProvider:
                         week.add(delta)
                     if last_event is None or ts > last_event:
                         last_event = ts
+            if last_event is None:
+                cursor = conn.execute(
+                    "SELECT data FROM message WHERE time_created < ? "
+                    "ORDER BY time_created DESC",
+                    (week_start_ms,),
+                )
+                while last_event is None and (
+                    rows := cursor.fetchmany(self._batch_size)
+                ):
+                    for (raw,) in rows:
+                        parsed = _parse_message(raw)
+                        if parsed is not None:
+                            last_event = parsed[0]
+                            break
         except (sqlite3.Error, OSError):
             return self._fail()
         finally:
